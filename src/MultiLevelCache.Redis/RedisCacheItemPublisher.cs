@@ -1,7 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
 using StackExchange.Redis;
 using System;
-using System.Threading;
 using System.Threading.Tasks;
 
 namespace MultiLevelCaching.Redis
@@ -11,10 +10,14 @@ namespace MultiLevelCaching.Redis
         private readonly IL1CacheProvider _cache;
         private readonly RedisChannel _channel;
         private readonly ILogger<RedisCacheItemPublisher<T>> _logger;
+        // Redis delivers a publisher's messages to its own subscription too. The sender id lets it ignore them.
+        private readonly string _senderId = Guid.NewGuid().ToString("N");
         private readonly ICacheItemSerializer _serializer;
         private readonly Func<Task<ISubscriber>> _subscriberFactory;
         private Lazy<Task<ISubscriber>> _subscriberLazy;
-        private Lazy<Task> _subscribeLazy;
+
+        private static readonly TimeSpan InitialSubscribeRetryDelay = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan MaxSubscribeRetryDelay = TimeSpan.FromMinutes(1);
 
         public RedisCacheItemPublisher(
             Func<Task<ISubscriber>> subscriberFactory,
@@ -39,8 +42,7 @@ namespace MultiLevelCaching.Redis
 
             if (publishMode.IsSubscribeEnabled())
             {
-                InitializeSubscribeLazy();
-                EnsureSubscribed();
+                _ = SubscribeWithRetry();
             }
         }
 
@@ -53,7 +55,7 @@ namespace MultiLevelCaching.Redis
                     throw new ArgumentNullException(nameof(key));
                 }
 
-                var bytes = _serializer.SerializeRemoveMessage<T>(key);
+                var bytes = _serializer.SerializeRemoveMessage<T>(key, _senderId);
                 if (bytes == null)
                 {
                     return;
@@ -80,7 +82,8 @@ namespace MultiLevelCaching.Redis
                     key,
                     value,
                     softExpiration: softExpiration,
-                    hardExpiration: hardExpiration
+                    hardExpiration: hardExpiration,
+                    senderId: _senderId
                 );
                 if (bytes == null)
                 {
@@ -111,55 +114,36 @@ namespace MultiLevelCaching.Redis
             });
         }
 
-        private void InitializeSubscribeLazy()
+        private Task<ISubscriber> GetSubscriber()
+            => _subscriberLazy.Value;
+
+        /// <summary>
+        /// Subscribes to cache messages, retrying until it succeeds. Without the retry, a failed first attempt
+        /// (Redis unavailable at startup, for example) would leave this cache ignoring messages from other
+        /// instances for the lifetime of the process.
+        /// </summary>
+        private async Task SubscribeWithRetry()
         {
-            _subscribeLazy = new Lazy<Task>(async () =>
+            var retryDelay = InitialSubscribeRetryDelay;
+
+            while (true)
             {
                 try
                 {
                     var subscriber = await GetSubscriber().ConfigureAwait(false);
                     await subscriber.SubscribeAsync(_channel, (channel, value) => HandleMessage(value)).ConfigureAwait(false);
-                    _logger?.LogInformation("Subscribed to Redis cache messages. Channel={_channel}", _channel);
+                    _logger?.LogInformation("Subscribed to Redis cache messages. Channel={Channel}", _channel);
+                    return;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    InitializeSubscribeLazy();
-                    throw;
+                    _logger?.LogError(ex, "An error occurred while subscribing to Redis cache messages. Retrying in {RetryDelay}. Channel={Channel}", retryDelay, _channel);
                 }
-            }, LazyThreadSafetyMode.ExecutionAndPublication);
-        }
 
-        private Task<ISubscriber> GetSubscriber()
-            => _subscriberLazy.Value;
-
-        private void EnsureSubscribed()
-        {
-            try
-            {
-                var subscribeTask = GetSubscribeTask();
-                if (!subscribeTask.IsCompleted)
-                {
-                    Task.Run(async () =>
-                    {
-                        try
-                        {
-                            await subscribeTask.ConfigureAwait(false);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger?.LogError(ex, "An error occurred while subscribing to Redis cache messages. Channel={Channel}", _channel);
-                        }
-                    });
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger?.LogError(ex, "An error occurred while subscribing to Redis cache messages. Channel={Channel}", _channel);
+                await Task.Delay(retryDelay).ConfigureAwait(false);
+                retryDelay = TimeSpan.FromTicks(Math.Min(retryDelay.Ticks * 2, MaxSubscribeRetryDelay.Ticks));
             }
         }
-
-        private Task GetSubscribeTask()
-            => _subscribeLazy.Value;
 
         private void HandleMessage(byte[] bytes)
         {
@@ -172,6 +156,12 @@ namespace MultiLevelCaching.Redis
             {
                 var message = _serializer.DeserializeMessage<T>(bytes);
                 if (message?.Key == null)
+                {
+                    return;
+                }
+
+                // This instance has already applied its own messages to L1.
+                if (message.SenderId == _senderId)
                 {
                     return;
                 }

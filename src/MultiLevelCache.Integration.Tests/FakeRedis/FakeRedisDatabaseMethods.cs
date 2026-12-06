@@ -3,6 +3,7 @@ using StackExchange.Redis;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace MultiLevelCaching.Integration.Tests.FakeRedis
@@ -11,6 +12,15 @@ namespace MultiLevelCaching.Integration.Tests.FakeRedis
     {
         private readonly MemoryCache _cache = new(new MemoryCacheOptions());
         private readonly int _millisecondsDelay;
+        private int _multiKeyCommandCount;
+
+        /// <summary>
+        /// Makes a command that takes several keys fail, as StackExchange.Redis makes it fail when the keys
+        /// are in different slots of a Redis Cluster.
+        /// </summary>
+        public bool RejectMultiKeyCommands { get; set; }
+
+        public int MultiKeyCommandCount => _multiKeyCommandCount;
 
         public FakeRedisDatabase(
             int millisecondsDelay = 0)
@@ -31,6 +41,8 @@ namespace MultiLevelCaching.Integration.Tests.FakeRedis
 
         public async Task<long> KeyDeleteAsync(RedisKey[] keys, CommandFlags flags = CommandFlags.None)
         {
+            OnMultiKeyCommand();
+
             if (_millisecondsDelay > 0)
             {
                 await Task.Delay(_millisecondsDelay).ConfigureAwait(false);
@@ -55,6 +67,8 @@ namespace MultiLevelCaching.Integration.Tests.FakeRedis
 
         public async Task<RedisValue[]> StringGetAsync(RedisKey[] keys, CommandFlags flags = CommandFlags.None)
         {
+            OnMultiKeyCommand();
+
             if (_millisecondsDelay > 0)
             {
                 await Task.Delay(_millisecondsDelay).ConfigureAwait(false);
@@ -63,6 +77,15 @@ namespace MultiLevelCaching.Integration.Tests.FakeRedis
             return keys
                 .Select(key => (RedisValue)(_cache.Get(key) ?? RedisValue.Null))
                 .ToArray();
+        }
+
+        private void OnMultiKeyCommand()
+        {
+            Interlocked.Increment(ref _multiKeyCommandCount);
+            if (RejectMultiKeyCommands)
+            {
+                throw new RedisCommandException("Multi-key operations must involve a single slot");
+            }
         }
 
         public Task<bool> StringSetAsync(RedisKey key, RedisValue value, TimeSpan? expiry, When when)

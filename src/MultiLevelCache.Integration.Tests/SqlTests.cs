@@ -187,6 +187,98 @@ namespace MultiLevelCaching.Integration.Tests
             await cache.Remove(Enumerable.Range(0, 1000));
         }
 
+        [TestMethod]
+        public async Task SetGetRemove_DuplicateKeys_Succeeds()
+        {
+            var connectionString = CreateConnectionString();
+            var l2Provider = new SqlL2CacheProvider(new() { DbFactory = () => new SqlConnection(connectionString) });
+            var key1 = $"{nameof(SetGetRemove_DuplicateKeys_Succeeds)}:{Guid.NewGuid()}";
+            var key2 = $"{nameof(SetGetRemove_DuplicateKeys_Succeeds)}:{Guid.NewGuid()}";
+
+            await l2Provider.Set(
+                new KeyValuePair<string, byte[]>[]
+                {
+                    new(key1, new byte[] { 1 }),
+                    new(key2, new byte[] { 2 }),
+                    new(key1, new byte[] { 3 })
+                },
+                new TimeSpan(0, 1, 0)
+            );
+
+            // The last value set for a key wins, and values are returned in the order of the keys requested.
+            var values = await l2Provider.Get(new[] { key1, key2, key1 });
+            Assert.AreEqual(3, values.Count);
+            CollectionAssert.AreEqual(new byte[] { 3 }, values[0]);
+            CollectionAssert.AreEqual(new byte[] { 2 }, values[1]);
+            CollectionAssert.AreEqual(new byte[] { 3 }, values[2]);
+
+            await l2Provider.Remove(new[] { key1, key2, key1 });
+
+            values = await l2Provider.Get(new[] { key1, key2 });
+            Assert.AreEqual(2, values.Count);
+            Assert.IsNull(values[0]);
+            Assert.IsNull(values[1]);
+        }
+
+        [TestMethod]
+        public async Task DeleteExpiredItems_DeletesOnlyItemsThatHaveExpired()
+        {
+            var connectionString = CreateConnectionString();
+            var l2Provider = new SqlL2CacheProvider(new()
+            {
+                DbFactory = () => new SqlConnection(connectionString),
+                // Only the call below deletes expired items.
+                ExpiredItemsDeletionInterval = null
+            });
+            var expiredKey = $"{nameof(DeleteExpiredItems_DeletesOnlyItemsThatHaveExpired)}:{Guid.NewGuid()}";
+            var currentKey = $"{nameof(DeleteExpiredItems_DeletesOnlyItemsThatHaveExpired)}:{Guid.NewGuid()}";
+            await l2Provider.Set(expiredKey, new byte[] { 1 }, new TimeSpan(0, -1, 0));
+            await l2Provider.Set(currentKey, new byte[] { 2 }, new TimeSpan(0, 1, 0));
+            Assert.AreEqual(1, await CountRows(connectionString, expiredKey));
+
+            var deletedCount = await l2Provider.DeleteExpiredItems();
+
+            Assert.IsTrue(deletedCount >= 1);
+            Assert.AreEqual(0, await CountRows(connectionString, expiredKey));
+            Assert.AreEqual(1, await CountRows(connectionString, currentKey));
+
+            await l2Provider.Remove(currentKey);
+        }
+
+        [TestMethod]
+        public async Task Set_ExpiredItemsDeletionIntervalElapsed_DeletesExpiredItems()
+        {
+            var connectionString = CreateConnectionString();
+            var expiredKey = $"{nameof(Set_ExpiredItemsDeletionIntervalElapsed_DeletesExpiredItems)}:{Guid.NewGuid()}";
+            var setupProvider = new SqlL2CacheProvider(new()
+            {
+                DbFactory = () => new SqlConnection(connectionString),
+                ExpiredItemsDeletionInterval = null
+            });
+            await setupProvider.Set(expiredKey, new byte[] { 1 }, new TimeSpan(0, -1, 0));
+
+            // The first operation of a provider starts a deletion in the background.
+            var l2Provider = new SqlL2CacheProvider(new() { DbFactory = () => new SqlConnection(connectionString) });
+            await l2Provider.Get("no such key");
+
+            for (int i = 0; i < 100 && await CountRows(connectionString, expiredKey) > 0; i++)
+            {
+                await Task.Delay(100);
+            }
+            Assert.AreEqual(0, await CountRows(connectionString, expiredKey));
+        }
+
+        private static async Task<int> CountRows(string connectionString, string key)
+        {
+            using (var connection = new SqlConnection(connectionString))
+            using (var command = new SqlCommand("SELECT COUNT(*) FROM [dbo].[CacheItems] WHERE [Key] = @Key", connection))
+            {
+                command.Parameters.AddWithValue("@Key", key);
+                await connection.OpenAsync();
+                return (int)await command.ExecuteScalarAsync();
+            }
+        }
+
         private static async Task<T> Fetch<TKey, T>(TKey key, IReadOnlyDictionary<TKey, T> db, int millisecondsDelay = 0)
         {
             if (millisecondsDelay > 0)

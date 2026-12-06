@@ -11,6 +11,9 @@ namespace MultiLevelCaching.ProtoBuf
         [ProtoMember(2)]
         public ProtoBufCacheItem<T> CacheItem { get; set; }
 
+        [ProtoMember(3)]
+        public string SenderId { get; set; }
+
         ICacheItem<T> ICacheItemMessage<T>.CacheItem => CacheItem;
     }
 }

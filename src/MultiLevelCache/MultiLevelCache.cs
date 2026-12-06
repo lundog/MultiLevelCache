@@ -15,8 +15,12 @@ namespace MultiLevelCaching
         protected bool EnableL2 => _l2Caches?.Any() ?? false;
         protected bool EnableNegativeCaching { get; }
 
-        protected virtual string CacheName => _cacheName ?? (_cacheName = DefaultCacheName());
-        private string _cacheName;
+        /// <summary>
+        /// The name that identifies this cache to other instances of it, for example as the channel that
+        /// cache items are published on. It is the name passed to the constructor, or else the full name
+        /// of the cache's type.
+        /// </summary>
+        protected string CacheName { get; }
 
         protected abstract string FormatKey(TKey key);
 
@@ -25,14 +29,37 @@ namespace MultiLevelCaching
         private readonly IReadOnlyList<L2Cache<T>> _l2Caches;
         private readonly ILogger<MultiLevelCache<TKey, T>> _logger;
 
+        /// <summary>
+        /// Creates a cache that is named after its type.
+        /// </summary>
         public MultiLevelCache(
             MultiLevelCacheSettings settings,
             ILoggerFactory loggerFactory = null)
+            : this(settings, loggerFactory, cacheNameOrDefault: null)
+        { }
+
+        /// <summary>
+        /// Creates a cache with a given name.
+        /// </summary>
+        /// <param name="cacheName">The value of <see cref="CacheName"/>. Required.</param>
+        public MultiLevelCache(
+            MultiLevelCacheSettings settings,
+            string cacheName,
+            ILoggerFactory loggerFactory = null)
+            : this(settings, loggerFactory, cacheNameOrDefault: RequireCacheName(cacheName))
+        { }
+
+        private MultiLevelCache(
+            MultiLevelCacheSettings settings,
+            ILoggerFactory loggerFactory,
+            string cacheNameOrDefault)
         {
             if (settings is null)
             {
                 throw new ArgumentNullException(nameof(settings));
             }
+
+            CacheName = cacheNameOrDefault ?? GetType().FullName;
 
             if (settings.BackgroundFetchThreshold.HasValue
                 && (settings.L1Settings == null || settings.BackgroundFetchThreshold >= settings.L1Settings.SoftDuration)
@@ -274,16 +301,7 @@ namespace MultiLevelCaching
 
         public Task Remove(TKey key)
         {
-            var keyString = FormatKey(key);
-
-            if (EnableL1)
-            {
-                _l1Cache.Remove(keyString);
-            }
-
-            return EnableL2
-                ? Task.WhenAll(_l2Caches.Select(c => c.Remove(keyString)))
-                : Task.CompletedTask;
+            return RemoveInner(new[] { FormatKey(key) });
         }
 
         public Task Remove(IEnumerable<TKey> keys)
@@ -301,14 +319,41 @@ namespace MultiLevelCaching
                 return Task.CompletedTask;
             }
 
+            return RemoveInner(keyStrings);
+        }
+
+        private Task RemoveInner(IList<string> keyStrings)
+        {
+            if (!EnableL2)
+            {
+                if (EnableL1)
+                {
+                    _l1Cache.Remove(keyStrings);
+                }
+                return Task.CompletedTask;
+            }
+
+            return RemoveL1AndL2(keyStrings);
+        }
+
+        /// <summary>
+        /// Removes keys from L1, then L2, then L1 again. Until L2 has been cleared, a request that misses L1
+        /// can still read an item from L2 and copy it back to L1. The second pass removes those copies, and
+        /// is when the removal is published, so that other instances also clear L1 after L2 has been cleared.
+        /// </summary>
+        private async Task RemoveL1AndL2(IList<string> keyStrings)
+        {
+            if (EnableL1)
+            {
+                _l1Cache.Remove(keyStrings, publish: false);
+            }
+
+            await Task.WhenAll(_l2Caches.Select(c => c.Remove(keyStrings))).ConfigureAwait(false);
+
             if (EnableL1)
             {
                 _l1Cache.Remove(keyStrings);
             }
-
-            return EnableL2
-                ? Task.WhenAll(_l2Caches.Select(c => c.Remove(keyStrings)))
-                : Task.CompletedTask;
         }
 
         public Task Set(TKey key, T value)
@@ -350,8 +395,10 @@ namespace MultiLevelCaching
                 : Task.CompletedTask;
         }
 
-        private string DefaultCacheName()
-            => GetType().FullName;
+        private static string RequireCacheName(string cacheName)
+            => string.IsNullOrEmpty(cacheName)
+                ? throw new ArgumentException($"{nameof(cacheName)} is required.", nameof(cacheName))
+                : cacheName;
 
         private async Task<IDictionary<TKey, GetCacheItemResult>> GetCacheItems(IEnumerable<TKey> keys)
         {
@@ -381,6 +428,17 @@ namespace MultiLevelCaching
 
             void update(IList<GetCacheItemResult> targetResults, IList<ICacheItem<T>> cacheItems)
             {
+                if (cacheItems.Count != targetResults.Count)
+                {
+                    // A read that failed returns no items. Any other count means the provider broke its contract,
+                    // and the items can't be matched to keys.
+                    if (cacheItems.Count != 0)
+                    {
+                        _logger?.LogError("A cache provider returned {ItemCount} items for {KeyCount} keys, so the items were ignored. A provider must return one item per key, in the order of the keys, with null for a key that was not found.", cacheItems.Count, targetResults.Count);
+                    }
+                    return;
+                }
+
                 for (int i = 0; i < cacheItems.Count; i++)
                 {
                     var cacheItem = cacheItems[i];
@@ -431,83 +489,111 @@ namespace MultiLevelCaching
             return results;
         }
 
-        private async Task<T> FetchAndCacheResult(
+        private Task<T> FetchAndCacheResult(
             TKey key,
             FetchContext fetchContext,
             Func<TKey, FetchContext, Task<T>> fetch)
         {
-            var value = await (EnableFetchMultiplexer
-                ? _fetchMultiplexer.GetMultiplexed(key, _key => fetch(_key, fetchContext))
-                : fetch(key, fetchContext)
-            ).ConfigureAwait(false);
-
-            if ((EnableL1 || EnableL2) && IsCacheable(value))
+            // The fetch caches its own result, so requests that join a multiplexed fetch share a single cache write.
+            async Task<T> fetchAndCache(TKey _key)
             {
-                var keyString = FormatKey(key);
+                var value = await fetch(_key, fetchContext).ConfigureAwait(false);
 
-                if (EnableL1)
+                if ((EnableL1 || EnableL2) && IsCacheable(value))
                 {
-                    SetL1(keyString, value);
-                }
-                if (EnableL2)
-                {
-                    if (fetchContext.IsBackground)
-                    {
-                        await SetL2(keyString, value).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        _ = Task.Run(() => SetL2(keyString, value));
-                    }
-                }
-            }
+                    var keyString = FormatKey(_key);
 
-            return value;
-        }
-
-        private async Task<IDictionary<TKey, T>> FetchAndCacheResults(
-            ICollection<TKey> keys,
-            FetchContext fetchContext,
-            Func<ICollection<TKey>, FetchContext, Task<IDictionary<TKey, T>>> fetch)
-        {
-            var values = await (EnableFetchMultiplexer
-                ? _fetchMultiplexer.GetMultiplexed(keys, _keys => fetch(_keys, fetchContext))
-                : fetch(keys, fetchContext)
-            ).ConfigureAwait(false);
-
-            if (!values.Any())
-            {
-                return values;
-            }
-
-            if (EnableL1 || EnableL2)
-            {
-                var valuesToSet = values
-                    .Where(valuePair => IsCacheable(valuePair.Value))
-                    .Select(valuePair => new KeyValuePair<string, T>(FormatKey(valuePair.Key), valuePair.Value))
-                    .ToList();
-
-                if (valuesToSet.Any())
-                {
                     if (EnableL1)
                     {
-                        SetL1(valuesToSet);
+                        SetL1(keyString, value);
                     }
                     if (EnableL2)
                     {
                         if (fetchContext.IsBackground)
                         {
-                            await SetL2(valuesToSet).ConfigureAwait(false);
+                            await SetL2(keyString, value).ConfigureAwait(false);
                         }
                         else
                         {
-                            _ = Task.Run(() => SetL2(valuesToSet));
+                            _ = Task.Run(() => SetL2(keyString, value));
                         }
                     }
                 }
+
+                return value;
             }
 
-            return values;
+            return EnableFetchMultiplexer
+                ? _fetchMultiplexer.GetMultiplexed(key, fetchAndCache)
+                : fetchAndCache(key);
+        }
+
+        private Task<IDictionary<TKey, T>> FetchAndCacheResults(
+            ICollection<TKey> keys,
+            FetchContext fetchContext,
+            Func<ICollection<TKey>, FetchContext, Task<IDictionary<TKey, T>>> fetch)
+        {
+            // The fetch caches its own results, so requests that join a multiplexed fetch share a single cache write.
+            async Task<IDictionary<TKey, T>> fetchAndCache(ICollection<TKey> _keys)
+            {
+                var values = await fetch(_keys, fetchContext).ConfigureAwait(false)
+                    ?? new Dictionary<TKey, T>();
+
+                if (EnableNegativeCaching)
+                {
+                    // A key that the fetch left out was not found. Add it with a default value, so that it is
+                    // cached and returned in the same way as a key that the fetch returned a default value for.
+                    var missingKeys = _keys
+                        .Where(key => !values.ContainsKey(key))
+                        .ToList();
+                    if (missingKeys.Count > 0)
+                    {
+                        values = new Dictionary<TKey, T>(values);
+                        foreach (var key in missingKeys)
+                        {
+                            values[key] = default;
+                        }
+                    }
+                }
+
+                if (!values.Any())
+                {
+                    return values;
+                }
+
+                if (EnableL1 || EnableL2)
+                {
+                    var valuesToSet = values
+                        .Where(valuePair => IsCacheable(valuePair.Value))
+                        .Select(valuePair => new KeyValuePair<string, T>(FormatKey(valuePair.Key), valuePair.Value))
+                        .ToList();
+
+                    if (valuesToSet.Any())
+                    {
+                        if (EnableL1)
+                        {
+                            SetL1(valuesToSet);
+                        }
+                        if (EnableL2)
+                        {
+                            if (fetchContext.IsBackground)
+                            {
+                                await SetL2(valuesToSet).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                _ = Task.Run(() => SetL2(valuesToSet));
+                            }
+                        }
+                    }
+                }
+
+                return values;
+            }
+
+            return EnableFetchMultiplexer
+                ? _fetchMultiplexer.GetMultiplexed(keys, fetchAndCache)
+                : fetchAndCache(keys);
         }
 
         private void SetL1(string keyString, T value)

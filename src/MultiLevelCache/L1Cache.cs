@@ -10,6 +10,7 @@ namespace MultiLevelCaching
         private TimeSpan SoftDuration { get; }
         private TimeSpan HardDuration { get; }
         private CacheItemPublishMode PublishMode { get; }
+        private bool PublishCopiesFromL2 { get; }
 
         private readonly IL1CacheProvider _provider;
         private readonly ICacheItemPublisher<T> _publisher;
@@ -44,6 +45,7 @@ namespace MultiLevelCaching
                     settings.PublishSettings.Serializer ?? throw new ArgumentException($"If {nameof(L1CacheSettings.PublishSettings)} is set, {nameof(settings.PublishSettings.Serializer)} is required.", nameof(settings.PublishSettings.Serializer))
                 );
                 PublishMode = settings.PublishSettings.PublishMode;
+                PublishCopiesFromL2 = settings.PublishSettings.PublishCopiesFromL2;
             }
             else
             {
@@ -89,7 +91,7 @@ namespace MultiLevelCaching
             }
         }
 
-        public void Remove(string key)
+        public void Remove(string key, bool publish = true)
         {
             try
             {
@@ -100,7 +102,7 @@ namespace MultiLevelCaching
 
                 _provider.Remove(key);
 
-                if (PublishMode.IsPublishEnabled())
+                if (publish && PublishMode.IsPublishEnabled())
                 {
                     _publisher?.PublishRemove(key);
                 }
@@ -111,7 +113,7 @@ namespace MultiLevelCaching
             }
         }
 
-        public void Remove(IEnumerable<string> keys)
+        public void Remove(IEnumerable<string> keys, bool publish = true)
         {
             try
             {
@@ -122,7 +124,7 @@ namespace MultiLevelCaching
 
                 foreach (var key in keys)
                 {
-                    Remove(key);
+                    Remove(key, publish);
                 }
             }
             catch (Exception ex)
@@ -154,6 +156,9 @@ namespace MultiLevelCaching
             }
         }
 
+        /// <summary>
+        /// Copies items that were read from L2. An item keeps its expirations if they are sooner than L1's.
+        /// </summary>
         public void Set(IEnumerable<KeyValuePair<string, ICacheItem<T>>> values)
         {
             try
@@ -165,7 +170,7 @@ namespace MultiLevelCaching
 
                 foreach (var valuePair in values)
                 {
-                    SetInner(valuePair.Key, valuePair.Value.Value, valuePair.Value.SoftExpiration, valuePair.Value.HardExpiration);
+                    SetInner(valuePair.Key, valuePair.Value.Value, valuePair.Value.SoftExpiration, valuePair.Value.HardExpiration, publish: PublishCopiesFromL2);
                 }
             }
             catch (Exception ex)
@@ -174,7 +179,7 @@ namespace MultiLevelCaching
             }
         }
 
-        private void SetInner(string key, T value, DateTime? softExpirationLimit = null, DateTime? hardExpirationLimit = null)
+        private void SetInner(string key, T value, DateTime? softExpirationLimit = null, DateTime? hardExpirationLimit = null, bool publish = true)
         {
             try
             {
@@ -193,7 +198,7 @@ namespace MultiLevelCaching
                     hardExpiration: hardExpiration
                 );
 
-                if (PublishMode.IsPublishEnabled())
+                if (publish && PublishMode.IsPublishEnabled())
                 {
                     _publisher?.PublishSet(
                         key,

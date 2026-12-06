@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace MultiLevelCaching.Tests
@@ -109,6 +110,160 @@ namespace MultiLevelCaching.Tests
             await cache.Remove(Enumerable.Range(0, 1000));
         }
 
+        [TestMethod]
+        public void GetOrAdd_ConcurrentRequests_SetsCacheOnce()
+        {
+            var l1Provider = new CountingL1CacheProvider();
+            var settings = new MultiLevelCacheSettings
+            {
+                L1Settings = new L1CacheSettings
+                {
+                    Provider = l1Provider,
+                    SoftDuration = new TimeSpan(0, 1, 0)
+                }
+            };
+            var cache = new TestCache<int, string>(settings);
+            int fetchCount = 0;
+
+            Enumerable.Range(0, 10)
+                .InvokeThreads(threadIdObject =>
+                {
+                    var value = cache.GetOrAdd(1, async key =>
+                    {
+                        Interlocked.Increment(ref fetchCount);
+                        await Task.Delay(500);
+                        return key.ToString();
+                    }).Result;
+                    Assert.AreEqual("1", value);
+                });
+
+            // All ten requests share one fetch, and only the fetch writes to the cache.
+            Assert.AreEqual(1, fetchCount);
+            Assert.AreEqual(1, l1Provider.SetCount);
+        }
+
+        [TestMethod]
+        public void GetOrAddMany_ConcurrentRequests_SetsCacheOncePerKey()
+        {
+            var l1Provider = new CountingL1CacheProvider();
+            var settings = new MultiLevelCacheSettings
+            {
+                L1Settings = new L1CacheSettings
+                {
+                    Provider = l1Provider,
+                    SoftDuration = new TimeSpan(0, 1, 0)
+                }
+            };
+            var cache = new TestCache<int, string>(settings);
+            int fetchedKeyCount = 0;
+
+            Enumerable.Range(0, 10)
+                .InvokeThreads(threadIdObject =>
+                {
+                    var values = cache.GetOrAdd(new[] { 1, 2, 3 }, async keys =>
+                    {
+                        Interlocked.Add(ref fetchedKeyCount, keys.Count);
+                        await Task.Delay(500);
+                        return (IDictionary<int, string>)keys.ToDictionary(key => key, key => key.ToString());
+                    }).Result;
+                    Assert.AreEqual(3, values.Count);
+                });
+
+            // Each key is fetched once, and only the fetch that returned it writes it to the cache.
+            Assert.AreEqual(3, fetchedKeyCount);
+            Assert.AreEqual(3, l1Provider.SetCount);
+        }
+
+        [TestMethod]
+        public async Task GetOrAddMany_NegativeCaching_CachesKeysTheFetchLeavesOut()
+        {
+            var settings = new MultiLevelCacheSettings
+            {
+                EnableNegativeCaching = true,
+                L1Settings = new L1CacheSettings
+                {
+                    Provider = new MemoryL1CacheProvider(),
+                    SoftDuration = new TimeSpan(0, 1, 0)
+                }
+            };
+            var cache = new TestCache<int, string>(settings);
+            int fetchCount = 0;
+            Func<ICollection<int>, Task<IDictionary<int, string>>> fetch = keys =>
+            {
+                Interlocked.Increment(ref fetchCount);
+                // Key 2 is not found.
+                return Task.FromResult<IDictionary<int, string>>(keys.Where(key => key != 2).ToDictionary(key => key, key => key.ToString()));
+            };
+
+            var fetchedValues = await cache.GetOrAdd(new[] { 1, 2 }, fetch);
+            var cachedValues = await cache.GetOrAdd(new[] { 1, 2 }, fetch);
+
+            // The key that was not found is returned with a default value, whether it was fetched or cached.
+            Assert.AreEqual(1, fetchCount);
+            foreach (var values in new[] { fetchedValues, cachedValues })
+            {
+                Assert.AreEqual(2, values.Count);
+                Assert.AreEqual("1", values[1]);
+                Assert.IsTrue(values.ContainsKey(2));
+                Assert.IsNull(values[2]);
+            }
+        }
+
+        [TestMethod]
+        public async Task GetOrAddMany_NoNegativeCaching_OmitsKeysTheFetchLeavesOut()
+        {
+            var settings = new MultiLevelCacheSettings
+            {
+                L1Settings = new L1CacheSettings
+                {
+                    Provider = new MemoryL1CacheProvider(),
+                    SoftDuration = new TimeSpan(0, 1, 0)
+                }
+            };
+            var cache = new TestCache<int, string>(settings);
+            int fetchCount = 0;
+            Func<ICollection<int>, Task<IDictionary<int, string>>> fetch = keys =>
+            {
+                Interlocked.Increment(ref fetchCount);
+                return Task.FromResult<IDictionary<int, string>>(keys.Where(key => key != 2).ToDictionary(key => key, key => key.ToString()));
+            };
+
+            var fetchedValues = await cache.GetOrAdd(new[] { 1, 2 }, fetch);
+            var cachedValues = await cache.GetOrAdd(new[] { 1, 2 }, fetch);
+
+            // Key 2 is fetched again, because it wasn't cached.
+            Assert.AreEqual(2, fetchCount);
+            foreach (var values in new[] { fetchedValues, cachedValues })
+            {
+                Assert.AreEqual(1, values.Count);
+                Assert.AreEqual("1", values[1]);
+            }
+        }
+
+        [TestMethod]
+        public async Task GetOrAddMany_ProviderReturnsTooManyItems_TreatsKeysAsMisses()
+        {
+            var serializer = new JsonCacheItemSerializer();
+            var l2Provider = new InMemoryL2CacheProvider
+            {
+                ExtraItem = serializer.Serialize("extra", DateTime.UtcNow.AddMinutes(1), DateTime.UtcNow.AddMinutes(2))
+            };
+            var settings = new MultiLevelCacheSettings();
+            settings.L2Settings.Add(new L2CacheSettings
+            {
+                Provider = l2Provider,
+                Serializer = serializer,
+                SoftDuration = new TimeSpan(0, 1, 0)
+            });
+            var cache = new TestCache<int, string>(settings);
+
+            var values = await cache.GetOrAdd(new[] { 1, 2 }, keys => Task.FromResult<IDictionary<int, string>>(keys.ToDictionary(key => key, key => key.ToString())));
+
+            Assert.AreEqual(2, values.Count);
+            Assert.AreEqual("1", values[1]);
+            Assert.AreEqual("2", values[2]);
+        }
+
         private static async Task<T> Fetch<TKey, T>(TKey key, FetchContext fetchContext, IReadOnlyDictionary<TKey, T> db, ILogger logger = null, int millisecondsDelay = 0)
         {
             if (millisecondsDelay > 0)
@@ -150,6 +305,26 @@ namespace MultiLevelCaching.Tests
 
             protected override string FormatKey(TKey key)
                 => $"{CacheName}:{key}";
+        }
+
+        private class CountingL1CacheProvider : IL1CacheProvider
+        {
+            private readonly MemoryL1CacheProvider _provider = new MemoryL1CacheProvider();
+            private int _setCount;
+
+            public int SetCount => _setCount;
+
+            public ICacheItem<T> Get<T>(string key)
+                => _provider.Get<T>(key);
+
+            public void Remove(string key)
+                => _provider.Remove(key);
+
+            public void Set<T>(string key, T value, DateTime softExpiration, DateTime hardExpiration)
+            {
+                Interlocked.Increment(ref _setCount);
+                _provider.Set(key, value, softExpiration, hardExpiration);
+            }
         }
     }
 }

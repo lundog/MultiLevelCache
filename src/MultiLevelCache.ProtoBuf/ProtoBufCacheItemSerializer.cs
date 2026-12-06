@@ -33,7 +33,8 @@ namespace MultiLevelCaching.ProtoBuf
                 }
                 
                 HandleNullCollection(cacheItem);
-                
+                SpecifyUtcExpirations(cacheItem);
+
                 return cacheItem;
             }
             catch (Exception ex)
@@ -61,6 +62,7 @@ namespace MultiLevelCaching.ProtoBuf
                 if (message.CacheItem != null)
                 {
                     HandleNullCollection(message.CacheItem);
+                    SpecifyUtcExpirations(message.CacheItem);
                 }
 
                 return message;
@@ -80,16 +82,18 @@ namespace MultiLevelCaching.ProtoBuf
                 HardExpiration = hardExpiration
             });
 
-        public byte[] SerializeRemoveMessage<T>(string key)
-            => SerializeInner(new ProtoBufCacheItemMessage<T>
-            {
-                Key = key
-            });
-
-        public byte[] SerializeSetMessage<T>(string key, T value, DateTime softExpiration, DateTime hardExpiration)
+        public byte[] SerializeRemoveMessage<T>(string key, string senderId)
             => SerializeInner(new ProtoBufCacheItemMessage<T>
             {
                 Key = key,
+                SenderId = senderId
+            });
+
+        public byte[] SerializeSetMessage<T>(string key, T value, DateTime softExpiration, DateTime hardExpiration, string senderId)
+            => SerializeInner(new ProtoBufCacheItemMessage<T>
+            {
+                Key = key,
+                SenderId = senderId,
                 CacheItem = new ProtoBufCacheItem<T>
                 {
                     Value = value,
@@ -152,6 +156,17 @@ namespace MultiLevelCaching.ProtoBuf
             {
                 cacheItem.Value = CollectionHelpers.EmptyOrDefault<T>();
             }
+        }
+
+        /// <summary>
+        /// ProtoBuf does not preserve <see cref="DateTime.Kind"/> by default, so expirations are deserialized
+        /// with an Unspecified Kind, which is read as local time when converted (to DateTimeOffset, for example).
+        /// Expirations are always UTC.
+        /// </summary>
+        private static void SpecifyUtcExpirations<T>(ProtoBufCacheItem<T> cacheItem)
+        {
+            cacheItem.SoftExpiration = DateTime.SpecifyKind(cacheItem.SoftExpiration, DateTimeKind.Utc);
+            cacheItem.HardExpiration = DateTime.SpecifyKind(cacheItem.HardExpiration, DateTimeKind.Utc);
         }
     }
 }
